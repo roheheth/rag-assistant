@@ -19,6 +19,14 @@ numpy>=1.26.0
 rank-bm25>=0.2.2
 langchain-text-splitters>=0.3.0
 
+# ── PII Redaction (two-pass: regex + NER) ─────────────────────────
+# License: MIT (Microsoft Presidio) — cleared for banking production.
+# spaCy model must be downloaded separately:
+#   python -m spacy download en_core_web_lg
+presidio-analyzer>=2.2.0
+presidio-anonymizer>=2.2.0
+spacy>=3.7.0
+
 # ── Config & Settings ─────────────────────────────────────────────
 pydantic-settings>=2.5.0
 python-dotenv>=1.0.1

@@ -38,6 +38,13 @@ class Settings(BaseSettings):
     # Example: {"secret-abc": {"role": "Teller", "department": "Retail"}}
     USERS_TOKEN_MAP: str = "{}"
 
+    # ── PII Redaction ─────────────────────────────────────────────
+    # NER-based PII detection augments the regex pass.
+    # Set PII_NER_ENABLED=false to use regex-only (faster for large batch ingestion).
+    # Default model: en_core_web_lg (best accuracy).  en_core_web_sm is faster.
+    PII_NER_ENABLED: bool = True
+    PII_NER_MODEL: str = "en_core_web_lg"
+
     # ── App ───────────────────────────────────────────────────────
     UPLOAD_DIR: str = "uploads"
 
