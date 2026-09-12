@@ -230,6 +230,7 @@ async def ask_question(
                 # ⚠️ Always use server-resolved identity, never request.user_role
                 user_role=current_user.role,
                 user_department=current_user.department,
+                user_id=current_user.token,   # truncated token prefix as session ID
             ),
             media_type="text/event-stream"
         )
@@ -295,3 +296,90 @@ async def get_stats():
         total_chats=total_chats,
         total_tokens_saved=total_saved,
     )
+
+
+# ── Audit Log Endpoint ─────────────────────────────────────────────────────
+
+from app.access_audit import AUDIT_COLLECTION
+
+
+@app.get("/api/audit/access-log")
+async def get_access_log(
+    current_user: UserIdentity = Depends(get_current_user),
+    # ── Pagination ──────────────────────────────────────────────────────
+    page: int = Query(default=1, ge=1, description="Page number (1-based)"),
+    page_size: int = Query(default=50, ge=1, le=200, description="Results per page"),
+    # ── Filters ─────────────────────────────────────────────────────────
+    date_from: Optional[str] = Query(default=None, description="ISO date lower bound (YYYY-MM-DD)"),
+    date_to:   Optional[str] = Query(default=None, description="ISO date upper bound (YYYY-MM-DD)"),
+    user_id:   Optional[str] = Query(default=None, description="Filter by user_id token prefix"),
+    withheld_only: bool      = Query(default=False, description="Only show queries where docs were withheld"),
+):
+    """
+    Paginated compliance audit log — Admin access only.
+
+    Returns access_audit_log entries with optional filters:
+      - date_from / date_to  : ISO date bounds (inclusive, on the 'timestamp' field)
+      - user_id              : partial match on session token prefix
+      - withheld_only        : show only queries where restricted docs were withheld
+
+    RBAC: Only callers whose server-resolved role is 'Admin' may access this
+    endpoint.  All others receive HTTP 403.  The role comes from the Bearer
+    token lookup — never from the request body.
+    """
+    # ── Admin-only guard (real RBAC, not dropdown) ───────────────────────
+    if current_user.role != "Admin":
+        logger.warning(
+            f"🚫 [Audit] Access denied to /api/audit/access-log — "
+            f"user_id={current_user.token} role={current_user.role} "
+            f"(Admin required)"
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied. Admin role required to view the audit log.",
+        )
+
+    db = get_db()
+
+    # ── Build MongoDB filter ─────────────────────────────────────────────
+    mongo_filter: dict = {}
+
+    if date_from or date_to:
+        ts_filter: dict = {}
+        if date_from:
+            ts_filter["$gte"] = date_from    # ISO string comparison works lexicographically
+        if date_to:
+            # Append T23:59:59Z so the upper bound is inclusive for the whole day
+            ts_filter["$lte"] = date_to + "T23:59:59Z"
+        mongo_filter["timestamp"] = ts_filter
+
+    if user_id:
+        mongo_filter["user_id"] = {"$regex": user_id, "$options": "i"}
+
+    if withheld_only:
+        mongo_filter["restricted_documents_withheld"] = {"$ne": [], "$exists": True}
+
+    # ── Paginate ─────────────────────────────────────────────────────────
+    skip = (page - 1) * page_size
+    total_count = await db[AUDIT_COLLECTION].count_documents(mongo_filter)
+
+    cursor = (
+        db[AUDIT_COLLECTION]
+        .find(mongo_filter, {"_id": 0})
+        .sort("timestamp", -1)        # most recent first
+        .skip(skip)
+        .limit(page_size)
+    )
+    entries = await cursor.to_list(length=page_size)
+
+    logger.info(
+        f"📋 [Audit] Admin query by {current_user.token} — "
+        f"filter={mongo_filter} total={total_count} page={page}"
+    )
+
+    return {
+        "total": total_count,
+        "page": page,
+        "page_size": page_size,
+        "entries": entries,
+    }

@@ -25,6 +25,19 @@ from app.rag_pipeline import (
     check_groundedness,
     ABSTENTION_MESSAGE,
 )
+from app.retriever import AuditableSearchResult
+
+
+def _wrap(chunks):
+    """Wrap a plain list of chunks into an AuditableSearchResult for mocking."""
+    return AuditableSearchResult(
+        chunks=chunks,
+        documents_matched_pre_rbac=len(chunks),
+        documents_returned_post_rbac=len(chunks),
+        restricted_documents_withheld=[],
+        safe_query="test query",
+    )
+
 
 # ── Sample chunk fixtures ─────────────────────────────────────────────────────
 
@@ -232,7 +245,7 @@ class TestPipelineSourcesEvent:
             )
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=TWO_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(TWO_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -240,6 +253,7 @@ class TestPipelineSourcesEvent:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="Summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()), \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="chat-cite-1")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -258,7 +272,6 @@ class TestPipelineSourcesEvent:
 
         types = [e["type"] for e in events]
 
-        # sources must appear after all chunks
         last_chunk_idx  = max((i for i, t in enumerate(types) if t == "chunk"), default=-1)
         sources_idx     = next((i for i, t in enumerate(types) if t == "sources"), -1)
         assert sources_idx > last_chunk_idx, (
@@ -273,7 +286,6 @@ class TestPipelineSourcesEvent:
         """
         pipeline = _make_pipeline()
 
-        # LLM hallucinates a completely different document name in its text
         async def _hallucinating_stream(*a, **kw):
             yield (
                 "According to the NatWest deposit policy [1], a five percent "
@@ -281,7 +293,7 @@ class TestPipelineSourcesEvent:
             )
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=TWO_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(TWO_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -289,6 +301,7 @@ class TestPipelineSourcesEvent:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="Summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()), \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="chat-cite-2")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -311,14 +324,12 @@ class TestPipelineSourcesEvent:
         sources = sources_events[0]["sources"]
         assert len(sources) == 2
 
-        # Source 1 must exactly match CHUNK_A
         assert sources[0]["index"]          == 1
         assert sources[0]["document_name"]  == "Mortgage Policy 2026"
         assert sources[0]["page_number"]    == 4
         assert sources[0]["effective_date"] == "2026-01-01"
         assert sources[0]["doc_status"]     == "Active"
 
-        # Source 2 must exactly match CHUNK_B
         assert sources[1]["index"]          == 2
         assert sources[1]["document_name"]  == "Personal Lending Guide Q1 2026"
         assert sources[1]["page_number"]    == 12
@@ -332,7 +343,7 @@ class TestPipelineSourcesEvent:
             yield "NatWest mortgage products require a deposit [1]."
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=[CHUNK_A])), \
+                   new=AsyncMock(return_value=_wrap([CHUNK_A]))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -340,6 +351,7 @@ class TestPipelineSourcesEvent:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="Summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()), \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="chat-cite-3")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -365,10 +377,11 @@ class TestPipelineSourcesEvent:
         pipeline = _make_pipeline()
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=[])), \
+                   new=AsyncMock(return_value=_wrap([]))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()), \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="chat-cite-4")), \
              patch("app.rag_pipeline.context_manager.get_chat",

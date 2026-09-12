@@ -17,6 +17,19 @@ import json
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
+from app.retriever import AuditableSearchResult
+
+
+def _wrap(chunks):
+    """Wrap a plain list of chunks into an AuditableSearchResult for mocking."""
+    return AuditableSearchResult(
+        chunks=chunks,
+        documents_matched_pre_rbac=len(chunks),
+        documents_returned_post_rbac=len(chunks),
+        restricted_documents_withheld=[],
+        safe_query="test query",
+    )
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1.  Groundedness check — pure unit tests (no I/O)
@@ -126,11 +139,12 @@ class TestAbstentionGate1:
             return
             yield  # pragma: no cover
 
-        with patch("app.rag_pipeline.retriever.search", new=AsyncMock(return_value=[])), \
+        with patch("app.rag_pipeline.retriever.search", new=AsyncMock(return_value=_wrap([]))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer", side_effect=_fake_stream), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c1")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -149,13 +163,9 @@ class TestAbstentionGate1:
         chunk_events = [e for e in events if e.get("type") == "chunk"]
         full_text = "".join(e["content"] for e in chunk_events)
 
-        # The abstention message must be present
         assert ABSTENTION_MESSAGE in full_text, (
             f"Expected abstention message in response, got: '{full_text}'"
         )
-
-        # LLM must NOT have been called (no stream_answer invocation allowed)
-        # We verify by checking the gap log was called with the correct reason
         mock_gap_log.assert_called_once()
         _, kwargs = mock_gap_log.call_args
         assert kwargs.get("reason") == "no_candidates" or mock_gap_log.call_args[0][3] == "no_candidates"
@@ -171,12 +181,13 @@ class TestAbstentionGate1:
             return
             yield  # pragma: no cover
 
-        with patch("app.rag_pipeline.retriever.search", new=AsyncMock(return_value=[])), \
+        with patch("app.rag_pipeline.retriever.search", new=AsyncMock(return_value=_wrap([]))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
                    side_effect=_should_not_be_called), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()), \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c2")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -204,12 +215,11 @@ class TestAbstentionGate2:
         """An off-topic LLM response is replaced by the hardcoded abstention message."""
         pipeline = _make_pipeline()
 
-        # LLM returns something completely unrelated to the chunks
         async def _ungrounded_stream(*a, **kw):
             yield "The French Revolution began in 1789 when citizens stormed the Bastille."
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=SAMPLE_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(SAMPLE_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -217,6 +227,7 @@ class TestAbstentionGate2:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c3")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -239,7 +250,6 @@ class TestAbstentionGate2:
             f"Expected abstention message but got: '{full_text}'"
         )
         mock_gap_log.assert_called_once()
-        # Verify reason = "ungrounded"
         args = mock_gap_log.call_args
         reason = args[1].get("reason") or args[0][3]
         assert reason == "ungrounded"
@@ -257,7 +267,7 @@ class TestAbstentionGate2:
             yield sentinel_response
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=SAMPLE_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(SAMPLE_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -265,6 +275,7 @@ class TestAbstentionGate2:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c4")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -283,7 +294,6 @@ class TestAbstentionGate2:
         chunk_events = [e for e in events if e.get("type") == "chunk"]
         full_text = "".join(e["content"] for e in chunk_events)
 
-        # User sees the clean abstention message — NOT the raw sentinel string
         assert ABSTENTION_MESSAGE in full_text
         assert LLM_ABSTAIN_SENTINEL not in full_text, (
             "Raw sentinel string leaked to the client — it should be replaced by the clean message."
@@ -305,7 +315,7 @@ class TestAbstentionGate2:
             yield grounded_response
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=SAMPLE_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(SAMPLE_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -313,6 +323,7 @@ class TestAbstentionGate2:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="summary")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c5")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -331,13 +342,10 @@ class TestAbstentionGate2:
         chunk_events = [e for e in events if e.get("type") == "chunk"]
         full_text = "".join(e["content"] for e in chunk_events)
 
-        # Grounded response MUST pass through — abstention message must NOT appear
         assert ABSTENTION_MESSAGE not in full_text, (
             "Abstention message incorrectly replaced a grounded response."
         )
         assert "mortgage" in full_text.lower()
-
-        # Gap log must NOT have been called for a grounded response
         mock_gap_log.assert_not_called()
 
 
@@ -349,10 +357,11 @@ class TestGapLogger:
         pipeline = _make_pipeline()
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=[])), \
+                   new=AsyncMock(return_value=_wrap([]))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c6")), \
              patch("app.rag_pipeline.context_manager.get_chat",
@@ -382,7 +391,7 @@ class TestGapLogger:
             yield "Paris is the capital of France and is famous for the Eiffel Tower."
 
         with patch("app.rag_pipeline.retriever.search",
-                   new=AsyncMock(return_value=SAMPLE_CHUNKS)), \
+                   new=AsyncMock(return_value=_wrap(SAMPLE_CHUNKS))), \
              patch("app.rag_pipeline.llm_service.classify_intent",
                    new=AsyncMock(return_value="question about uploaded documents")), \
              patch("app.rag_pipeline.llm_service.stream_answer",
@@ -390,6 +399,7 @@ class TestGapLogger:
              patch("app.rag_pipeline.llm_service.generate_summary_only",
                    new=AsyncMock(return_value="s")), \
              patch("app.rag_pipeline.log_retrieval_gap", new=AsyncMock()) as mock_gap_log, \
+             patch("app.rag_pipeline.log_access_event", new=AsyncMock()), \
              patch("app.rag_pipeline.context_manager.create_chat",
                    new=AsyncMock(return_value="c7")), \
              patch("app.rag_pipeline.context_manager.get_chat",

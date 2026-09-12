@@ -171,6 +171,64 @@ class QdrantService:
         )
         return hits
 
+    def search_vectors_unfiltered(
+        self,
+        query_vector: List[float],
+        top_k: int = 20,
+    ) -> List[Dict]:
+        """
+        Run ANN search WITHOUT the clearance_level RBAC filter.
+
+        Used exclusively by the audit pipeline to determine which documents
+        matched the query vector BEFORE role-based access control was applied.
+        The diff between this result and search_vectors() reveals which
+        higher-clearance documents were withheld from the user.
+
+        Filters still applied (universally applicable policy):
+          - doc_status == "Active"
+          - effective_date <= today <= expiry_date
+
+        Returns:
+            List of dicts: [{chunk_id, document_id, document_name,
+                             clearance_level, score}]
+            Never returns chunk text or embeddings.
+        """
+        today = date_type.today().isoformat()
+
+        must_conditions = [
+            FieldCondition(key="doc_status", match=MatchValue(value="Active")),
+        ]
+
+        results = self.client.query_points(
+            collection_name=self.collection,
+            query=query_vector,
+            limit=top_k,
+            with_payload=True,
+            query_filter=Filter(must=must_conditions),
+        )
+
+        hits = []
+        for point in results.points:
+            eff = point.payload.get("effective_date", "0000-01-01") or "0000-01-01"
+            exp = point.payload.get("expiry_date",    "2099-12-31") or "2099-12-31"
+            if not (eff <= today <= exp):
+                continue
+            # Return ONLY metadata — never text, never embedding
+            hits.append({
+                "chunk_id":        point.payload.get("chunk_id", ""),
+                "document_id":     point.payload.get("document_id", ""),
+                "document_name":   point.payload.get("document_name", ""),
+                "clearance_level": point.payload.get("clearance_level", "Internal"),
+                "score":           point.score,
+            })
+
+        logger.debug(
+            f"🔍 Qdrant (unfiltered): {len(hits)} candidates before RBAC "
+            f"(no clearance filter applied)"
+        )
+        return hits
+
+
     def delete_by_document(self, document_id: str):
         """
         Delete all Qdrant vectors belonging to a specific document.

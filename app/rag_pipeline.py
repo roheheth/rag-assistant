@@ -45,6 +45,7 @@ from app.retriever import retriever
 from app.llm_service import llm_service
 from app.context_manager import context_manager
 from app.gap_logger import log_retrieval_gap, REASON_NO_CANDIDATES, REASON_UNGROUNDED
+from app.access_audit import log_access_event
 from app.models import Source
 
 logger = logging.getLogger(__name__)
@@ -176,18 +177,22 @@ class RAGPipeline:
         chat_id: Optional[str] = None,
         user_role: str = "Admin",
         user_department: Optional[str] = None,
+        user_id: str = "dev-default",
     ):
         """
         Process a user question and stream the response via SSE.
 
         SSE event types emitted (in order):
-          metadata — {type, chat_id, turn_number}        (no sources here)
-          chunk    — {type, content}  × N                (answer tokens)
-          sources  — {type, sources: [...]}               (after stream done)
-          done     — {type}                               (terminal sentinel)
+          metadata — {type, chat_id, turn_number}
+          chunk    — {type, content} × N
+          sources  — {type, sources: [...]}
+          done     — {type}
 
-        Two hard abstention gates protect against hallucination.
-        Citations are built server-side and sent as the 'sources' event.
+        An access_audit_log entry is written on EVERY query path:
+          • Gate 1 abstention (no candidates)
+          • Gate 2 abstention (ungrounded response)
+          • Successful answer
+          • Conversational bypass (no document retrieval)
         """
         USE_PYINSTRUMENT = Profiler is not None
         start_time = time.time()
@@ -217,11 +222,16 @@ class RAGPipeline:
 
         # ── 4. Retrieve relevant chunks (document questions only) ───────
         if intent == "question about uploaded documents":
-            retrieved_chunks = await retriever.search(
+            search_result = await retriever.search(
                 question,
                 user_role=user_role,
                 user_department=user_department,
             )
+            retrieved_chunks           = search_result.chunks
+            pre_rbac_count             = search_result.documents_matched_pre_rbac
+            post_rbac_count            = search_result.documents_returned_post_rbac
+            withheld_docs              = search_result.restricted_documents_withheld
+            safe_query                 = search_result.safe_query
 
             # ── ABSTENTION GATE 1: Empty retrieval ──────────────────────
             if not retrieved_chunks:
@@ -234,6 +244,17 @@ class RAGPipeline:
                     user_role=user_role,
                     department=user_department or "Unknown",
                     reason=REASON_NO_CANDIDATES,
+                )
+                await log_access_event(
+                    user_id=user_id,
+                    role=user_role,
+                    department=user_department or "Unknown",
+                    query_text=safe_query,
+                    documents_matched_pre_rbac=pre_rbac_count,
+                    documents_returned_post_rbac=0,
+                    restricted_documents_withheld=withheld_docs,
+                    abstained=True,
+                    chat_id=chat_id,
                 )
                 _meta = json.dumps({"type": "metadata", "chat_id": chat_id, "turn_number": turn_count})
                 yield f"data: {_meta}\n\n"
@@ -249,8 +270,12 @@ class RAGPipeline:
         else:
             logger.info("Router: conversational intent — bypassing document search")
             retrieved_chunks = []
+            pre_rbac_count   = 0
+            post_rbac_count  = 0
+            withheld_docs    = []
+            safe_query       = question   # no retrieval, no PII concern from redact_query
 
-        # ── 5. Yield metadata (no sources yet — they come after the stream) ─
+        # ── 5. Yield metadata ───────────────────────────────────────────
         _meta = json.dumps({"type": "metadata", "chat_id": chat_id, "turn_number": turn_count})
         yield f"data: {_meta}\n\n"
 
@@ -265,6 +290,7 @@ class RAGPipeline:
             full_answer += token
 
         # ── ABSTENTION GATE 2: Groundedness check ──────────────────────
+        gate2_abstained = False
         if retrieved_chunks and not check_groundedness(full_answer, retrieved_chunks):
             logger.warning(
                 f"🚫 [Abstention/Gate2] Ungrounded response — role={user_role} "
@@ -277,10 +303,9 @@ class RAGPipeline:
                 reason=REASON_UNGROUNDED,
             )
             full_answer = ABSTENTION_MESSAGE
+            gate2_abstained = True
 
         # ── 7. Validate and clean LLM inline markers ────────────────────
-        # Only run when we have context chunks to validate against.
-        # Abstention responses pass through unchanged (they have no markers).
         if retrieved_chunks and full_answer != ABSTENTION_MESSAGE:
             full_answer = validate_inline_markers(full_answer, len(retrieved_chunks))
 
@@ -291,18 +316,27 @@ class RAGPipeline:
             yield f"data: {_chunk}\n\n"
 
         # ── 9. Build and emit server-side Sources block ─────────────────
-        # Sources come AFTER the token stream so the client can render
-        # them as a rich structured component, not parse them from text.
-        # Source metadata comes exclusively from retrieved_chunks —
-        # nothing the LLM output said is used here.
         verified_sources = build_sources_block(retrieved_chunks)
         _sources_payload = json.dumps({"type": "sources", "sources": verified_sources})
         yield f"data: {_sources_payload}\n\n"
-
-        # Terminal sentinel — lets the client know the stream is complete
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
-        # ── 10. Summary + context update ────────────────────────────────
+        # ── 10. Write access audit log ──────────────────────────────────
+        # Fires on EVERY path that reaches here (Gate 2 abstention + success).
+        # Gate 1 abstention logs earlier and returns before this point.
+        await log_access_event(
+            user_id=user_id,
+            role=user_role,
+            department=user_department or "Unknown",
+            query_text=safe_query,
+            documents_matched_pre_rbac=pre_rbac_count,
+            documents_returned_post_rbac=post_rbac_count if not gate2_abstained else 0,
+            restricted_documents_withheld=withheld_docs,
+            abstained=gate2_abstained,
+            chat_id=chat_id,
+        )
+
+        # ── 11. Summary + context update ────────────────────────────────
         if not retrieved_chunks:
             summary_answer = full_answer
         else:
@@ -318,6 +352,7 @@ class RAGPipeline:
         total_time = time.time() - start_time
         logger.info(
             f"✓ Done | chat_id={chat_id} | sources={len(verified_sources)} | "
+            f"withheld={len(withheld_docs)} | abstained={gate2_abstained} | "
             f"total={total_time:.3f}s"
         )
 

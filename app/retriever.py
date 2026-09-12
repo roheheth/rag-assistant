@@ -2,18 +2,21 @@
 Hybrid retriever using Qdrant for vector search and MongoDB for BM25 keyword search.
 
 Flow:
-  1. Query Qdrant for top-K ANN vector matches (fast, indexed, off-server math).
-  2. Load child chunk tokens from MongoDB for BM25 scoring (in-memory keyword match).
-  3. Merge both rankings using Reciprocal Rank Fusion (RRF).
-  4. Fetch full Parent chunk text from MongoDB for LLM context.
+  1. Query Qdrant (unfiltered) to count pre-RBAC matches for audit.
+  2. Query Qdrant (RBAC-filtered) for actual candidates.
+  3. Diff the two sets to identify withheld higher-clearance documents.
+  4. Load child chunk tokens from MongoDB for BM25 scoring.
+  5. Merge both rankings using Reciprocal Rank Fusion (RRF).
+  6. Fetch full Parent chunk text from MongoDB for LLM context.
 
-Since vectors are stored in Qdrant with an HNSW index, vector search now runs in
-O(log N) instead of O(N), making it scalable to hundreds of thousands of chunks.
+Returns an AuditableSearchResult carrying both the ranked chunks and
+the audit metadata needed to populate the access_audit_log collection.
 """
 
 import re
 import numpy as np
 from typing import List, Dict, Optional
+from dataclasses import dataclass, field
 from rank_bm25 import BM25Okapi
 from app.database import get_db
 from app.embeddings import embedding_service
@@ -25,6 +28,27 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+@dataclass
+class AuditableSearchResult:
+    """
+    Carries the retrieval output alongside all data needed to write an
+    access_audit_log entry.
+
+    chunks                      — ranked parent chunks to feed to the LLM
+    documents_matched_pre_rbac  — count of Qdrant hits before clearance filter
+    documents_returned_post_rbac— count of parent chunks returned to pipeline
+    restricted_documents_withheld — metadata-only list of docs blocked by RBAC
+                                    [{document_id, document_name, clearance_level}]
+                                    NEVER includes chunk text
+    safe_query                  — PII-redacted query for audit log storage
+    """
+    chunks: List[Dict] = field(default_factory=list)
+    documents_matched_pre_rbac: int = 0
+    documents_returned_post_rbac: int = 0
+    restricted_documents_withheld: List[Dict] = field(default_factory=list)
+    safe_query: str = ""
+
+
 class Retriever:
     """Retrieves the most relevant document chunks for a query via Hybrid Search."""
 
@@ -32,17 +56,63 @@ class Retriever:
         """Convert text into lowercase word tokens, filtering out punctuation."""
         return re.findall(r'\w+', text.lower())
 
+    def _identify_withheld_docs(
+        self,
+        unfiltered_hits: List[Dict],
+        allowed_chunk_ids: set,
+        user_role: str,
+    ) -> List[Dict]:
+        """
+        Compare the unfiltered Qdrant hits against the RBAC-filtered set.
+        Return metadata for any document that was matched by the query vector
+        but whose clearance_level exceeds the user's role permission.
+
+        Returns a deduplicated list of:
+            {document_id, document_name, clearance_level}
+
+        SECURITY: chunk text is deliberately excluded.
+        """
+        allowed_levels = qdrant_service.ROLE_CLEARANCE_MAP.get(user_role, ["Public"])
+        seen_doc_ids: set = set()
+        withheld: List[Dict] = []
+
+        for hit in unfiltered_hits:
+            chunk_id = hit.get("chunk_id", "")
+            clearance = hit.get("clearance_level", "Internal")
+            doc_id    = hit.get("document_id", "")
+
+            # A document is withheld if:
+            #   - it is NOT in the RBAC-filtered result set, AND
+            #   - its clearance level is above what the user is allowed
+            if chunk_id not in allowed_chunk_ids and clearance not in allowed_levels:
+                if doc_id not in seen_doc_ids:
+                    seen_doc_ids.add(doc_id)
+                    withheld.append({
+                        "document_id":    doc_id,
+                        "document_name":  hit.get("document_name", "Unknown"),
+                        "clearance_level": clearance,
+                    })
+
+        return withheld
+
     async def search(
         self,
         query: str,
         top_k: int = None,
         user_role: str = "Admin",
         user_department: Optional[str] = None,
-    ) -> List[Dict]:
+    ) -> AuditableSearchResult:
         """
         Find the top-k most relevant Parent chunks using Hybrid Search (BM25 + Qdrant + RRF).
-        Applies PII redaction to the query before embedding.
-        Applies RBAC and temporal filters via Qdrant payload pre-filtering.
+
+        Returns an AuditableSearchResult containing:
+          - The ranked parent chunks (for the LLM)
+          - Pre/post RBAC counts and withheld doc metadata (for the audit log)
+
+        Two Qdrant queries are run:
+          1. Unfiltered (doc_status + date only) → establishes pre-RBAC count
+          2. RBAC-filtered (+ clearance_level)   → the actual result set
+        The diff produces the restricted_documents_withheld list.
         """
         if top_k is None:
             top_k = settings.TOP_K
@@ -50,33 +120,58 @@ class Retriever:
         db = get_db()
         candidate_count = min(top_k * 4, 100)
 
-        # ── 1. Redact PII from query, then embed ───────────────────
+        # ── 1. Redact PII from query, then embed ───────────────────────
         safe_query = redact_query(query)
         query_embedding = await embedding_service.get_embedding(
             safe_query, is_query=True
         )
 
-        # ── 2. Vector Search via Qdrant (ANN + RBAC + Date filter) ─
-        # Returns [(chunk_id, score)] sorted by descending cosine similarity
-        qdrant_hits = qdrant_service.search_vectors(
-            query_vector=query_embedding,
-            top_k=candidate_count,
-            user_role=user_role,
-            user_department=user_department,
+        # ── 2a. Unfiltered search (for audit pre-RBAC count) ───────────
+        # Runs WITHOUT clearance filter to see everything that matched.
+        import asyncio
+        unfiltered_hits = await asyncio.to_thread(
+            qdrant_service.search_vectors_unfiltered,
+            query_embedding,
+            candidate_count,
+        )
+        pre_rbac_count = len(unfiltered_hits)
+        unfiltered_chunk_ids = {h["chunk_id"] for h in unfiltered_hits}
+
+        # ── 2b. RBAC-filtered search (actual candidates) ───────────────
+        qdrant_hits = await asyncio.to_thread(
+            qdrant_service.search_vectors,
+            query_embedding,
+            candidate_count,
+            user_role,
+            user_department,
         )
 
         if not qdrant_hits:
             logger.warning("Qdrant returned 0 vector results — no documents indexed yet.")
-            return []
+            withheld = self._identify_withheld_docs(
+                unfiltered_hits, set(), user_role
+            )
+            return AuditableSearchResult(
+                chunks=[],
+                documents_matched_pre_rbac=pre_rbac_count,
+                documents_returned_post_rbac=0,
+                restricted_documents_withheld=withheld,
+                safe_query=safe_query,
+            )
 
         # Build a quick lookup: chunk_id → qdrant_score
         qdrant_score_map: Dict[str, float] = {
             chunk_id: score for chunk_id, score in qdrant_hits
         }
         qdrant_chunk_ids = list(qdrant_score_map.keys())
+        allowed_chunk_ids = set(qdrant_chunk_ids)
 
-        # ── 3. Fetch matching child chunk metadata from MongoDB ─────
-        # We only fetch the candidates returned by Qdrant (not ALL chunks)
+        # ── 3. Identify withheld higher-clearance documents ────────────
+        withheld = self._identify_withheld_docs(
+            unfiltered_hits, allowed_chunk_ids, user_role
+        )
+
+        # ── 4. Fetch matching child chunk metadata from MongoDB ─────────
         cursor = db.chunks.find(
             {"chunk_id": {"$in": qdrant_chunk_ids}},
             {
@@ -94,16 +189,21 @@ class Retriever:
 
         if not children:
             logger.warning("Qdrant returned hits but MongoDB has no matching chunk metadata.")
-            return []
+            return AuditableSearchResult(
+                chunks=[],
+                documents_matched_pre_rbac=pre_rbac_count,
+                documents_returned_post_rbac=0,
+                restricted_documents_withheld=withheld,
+                safe_query=safe_query,
+            )
 
-        # ── 4. BM25 Keyword Search ─────────────────────────────────
+        # ── 5. BM25 Keyword Search ──────────────────────────────────────
         tokenized_corpus = [c.get("tokens") or self._tokenize(c["text"]) for c in children]
         bm25 = BM25Okapi(tokenized_corpus)
         tokenized_query = self._tokenize(query)
         bm25_scores = bm25.get_scores(tokenized_query)
 
-        # ── 5. Build rank maps for both algorithms ─────────────────
-        # Qdrant rank: order by Qdrant score descending
+        # ── 6. Build rank maps for both algorithms ──────────────────────
         qdrant_scores_ordered = np.array(
             [qdrant_score_map.get(c["chunk_id"], 0.0) for c in children],
             dtype=np.float32,
@@ -111,17 +211,16 @@ class Retriever:
         qdrant_rankings = np.argsort(qdrant_scores_ordered)[::-1]
         qdrant_rank_map = {idx: rank for rank, idx in enumerate(qdrant_rankings)}
 
-        # BM25 rank: order by BM25 score descending
         bm25_rankings = np.argsort(bm25_scores)[::-1]
         bm25_rank_map = {idx: rank for rank, idx in enumerate(bm25_rankings)}
 
-        # ── 6. Reciprocal Rank Fusion (RRF) ────────────────────────
+        # ── 7. Reciprocal Rank Fusion (RRF) ────────────────────────────
         rrf_scores = np.array([
             (1.0 / (60.0 + qdrant_rank_map[idx])) + (1.0 / (60.0 + bm25_rank_map[idx]))
             for idx in range(len(children))
         ])
 
-        # ── 7. Filter & Deduplicate by Parent ─────────────────────
+        # ── 8. Filter & Deduplicate by Parent ──────────────────────────
         top_rrf_indices = np.argsort(rrf_scores)[::-1]
 
         seen_parent_ids = []
@@ -132,7 +231,6 @@ class Retriever:
             v_score = float(qdrant_scores_ordered[idx])
             b_score = float(bm25_scores[idx])
 
-            # Keep if it passes the similarity threshold OR is a keyword hit
             if v_score < settings.SIMILARITY_THRESHOLD and b_score <= 0:
                 continue
 
@@ -149,9 +247,15 @@ class Retriever:
 
         if not seen_parent_ids:
             logger.info("No chunks passed the similarity or lexical threshold")
-            return []
+            return AuditableSearchResult(
+                chunks=[],
+                documents_matched_pre_rbac=pre_rbac_count,
+                documents_returned_post_rbac=0,
+                restricted_documents_withheld=withheld,
+                safe_query=safe_query,
+            )
 
-        # ── 8. Fetch Parent chunks from MongoDB ─────────────────────
+        # ── 9. Fetch Parent chunks from MongoDB ────────────────────────
         parent_cursor = db.parent_chunks.find(
             {"parent_id": {"$in": seen_parent_ids}},
             {"_id": 0, "parent_id": 1, "text": 1, "document_name": 1,
@@ -161,29 +265,37 @@ class Retriever:
         parent_docs = await parent_cursor.to_list(length=None)
         parent_map = {p["parent_id"]: p for p in parent_docs}
 
-        # ── 9. Build final ranked results ──────────────────────────
-        results = []
+        # ── 10. Build final ranked results ─────────────────────────────
+        chunks = []
         for parent_id in seen_parent_ids:
             parent = parent_map.get(parent_id)
             if not parent:
                 continue
-            results.append({
+            chunks.append({
                 "text":              parent["text"],
                 "document_name":     parent["document_name"],
                 "document_id":       parent["document_id"],
                 "page_number":       parent.get("page_number"),
                 "score":             best_score_for_parent[parent_id],
                 "vector_similarity": best_vector_similarity[parent_id],
-                # Banking compliance metadata for citations
                 "effective_date":    parent.get("effective_date", ""),
                 "doc_status":        parent.get("doc_status", "Active"),
             })
 
         logger.info(
-            f"✓ Retrieved {len(results)} parent chunks via Qdrant+BM25+RRF "
-            f"(top scores: {[round(r['score'], 4) for r in results[:3]]})"
+            f"✓ Retrieved {len(chunks)} parent chunks via Qdrant+BM25+RRF "
+            f"| pre_rbac={pre_rbac_count} post_rbac={len(chunks)} "
+            f"withheld={len(withheld)} "
+            f"(top scores: {[round(r['score'], 4) for r in chunks[:3]]})"
         )
-        return results
+
+        return AuditableSearchResult(
+            chunks=chunks,
+            documents_matched_pre_rbac=pre_rbac_count,
+            documents_returned_post_rbac=len(chunks),
+            restricted_documents_withheld=withheld,
+            safe_query=safe_query,
+        )
 
 
 retriever = Retriever()
