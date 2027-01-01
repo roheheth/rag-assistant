@@ -15,17 +15,17 @@ class Settings(BaseSettings):
     QDRANT_PATH: str = "./qdrant_storage"
     QDRANT_COLLECTION: str = "rag_chunks"
 
-    PARENT_CHUNK_SIZE: int = 2000
-    PARENT_CHUNK_OVERLAP: int = 200
-    CHILD_CHUNK_SIZE: int = 500
-    CHILD_CHUNK_OVERLAP: int = 75
+    PARENT_CHUNK_SIZE: int = 1000
+    PARENT_CHUNK_OVERLAP: int = 100
+    CHILD_CHUNK_SIZE: int = 400
+    CHILD_CHUNK_OVERLAP: int = 50
 
     # ── Retrieval ─────────────────────────────────────────────────
-    TOP_K: int = 10
+    TOP_K: int = 5
     SIMILARITY_THRESHOLD: float = 0.5
 
     # ── Generation ────────────────────────────────────────────────
-    FULL_ANSWER_MAX_TOKENS: int = 512
+    FULL_ANSWER_MAX_TOKENS: int = 1024
     SUMMARY_MAX_TOKENS: int = 256
     CONTEXT_SUMMARY_MAX_TOKENS: int = 300
 

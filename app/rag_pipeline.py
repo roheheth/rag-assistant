@@ -217,6 +217,17 @@ class RAGPipeline:
         # ── 2. Load rolling previous context ───────────────────────────
         previous_context = await context_manager.get_rolling_context(chat_id)
 
+        # ── 2.5 Prompt Injection Guardrail ─────────────────────────────
+        is_adversarial, reason = await llm_service.is_adversarial_prompt(question)
+        if is_adversarial:
+            logger.warning(f"🛡️ Blocked prompt injection for chat {chat_id}: {reason}")
+            yield f"data: {json.dumps({'type': 'metadata', 'chat_id': chat_id, 'turn_number': turn_count})}\n\n"
+            rejection_msg = "Security Notice: Your query could not be processed because it contains instructions that attempt to override system guidelines."
+            yield f"data: {json.dumps({'type': 'chunk', 'content': rejection_msg})}\n\n"
+            yield f"data: {json.dumps({'type': 'sources', 'sources': []})}\n\n"
+            yield f"data: {json.dumps({'type': 'done'})}\n\n"
+            return
+
         # ── 3. Intent routing ───────────────────────────────────────────
         intent = await llm_service.classify_intent(question)
 

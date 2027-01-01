@@ -74,6 +74,21 @@ class ContextManager:
             return chat["rolling_context"]
         return None
 
+    @staticmethod
+    def _sanitize_for_storage(text: str) -> str:
+        """Strip dangerous XML tags or delimiters before persisting into rolling context."""
+        cleaned = (
+            text.replace("<document_context>", "")
+            .replace("</document_context>", "")
+            .replace("<user_question>", "")
+            .replace("</user_question>", "")
+            .replace("<conversation_history>", "")
+            .replace("</conversation_history>", "")
+            .replace("<system>", "")
+            .replace("</system>", "")
+        )
+        return cleaned.strip()
+
     async def update_context(
         self,
         chat_id: str,
@@ -102,8 +117,12 @@ class ContextManager:
         if not chat:
             raise ValueError(f"Chat {chat_id} not found")
 
+        # Sanitize entries to prevent context poisoning
+        clean_q = self._sanitize_for_storage(question)
+        clean_a = self._sanitize_for_storage(summary_answer)
+
         # Build new context entry using summary (not full answer)
-        new_entry = f"Q: {question}\nA: {summary_answer}"
+        new_entry = f"Q: {clean_q}\nA: {clean_a}"
 
         # Append to existing rolling context
         current_context = chat.get("rolling_context", "")
